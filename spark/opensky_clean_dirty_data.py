@@ -1,6 +1,6 @@
 
 from datetime import datetime, timedelta
-
+from pyspark import StorageLevel
 from airflow import DAG
 from airflow.operators.python import PythonOperator
 from airflow.sensors.python import PythonSensor
@@ -344,24 +344,34 @@ def validate_required_columns(spark, typed_df):
 
 
 # ============================================================
-# 5. REMOVE DUPLICATE RECORDS
+# 5. REMOVE DUPLICATES FOR SILVER INSERTION ONLY
 # ============================================================
 def deduplicate_data(spark, valid_df):
 
-    print("STEP 5: REMOVING DUPLICATE RECORDS")
+    print("STEP 5: REMOVING DUPLICATES FOR SILVER INSERTION")
 
-    if "row_hash" not in valid_df.columns:
-        raise ValueError(
-            "row_hash is required for duplicate prevention."
-        )
+    required_columns = [
+        "row_hash",
+        "dirty_record_id"
+    ]
+
+    for column_name in required_columns:
+        if column_name not in valid_df.columns:
+            raise ValueError(
+                f"{column_name} is required for duplicate prevention."
+            )
 
     valid_df = valid_df.filter(
         F.col("row_hash").isNotNull()
         & (F.trim(F.col("row_hash")) != "")
+        & F.col("dirty_record_id").isNotNull()
     )
 
-    window_spec = Window.partitionBy("row_hash").orderBy(
-        F.col("last_contact").desc_nulls_last()
+    window_spec = Window.partitionBy(
+        "row_hash"
+    ).orderBy(
+        F.col("last_contact").desc_nulls_last(),
+        F.col("dirty_record_id").asc()
     )
 
     deduplicated_df = (
@@ -370,49 +380,55 @@ def deduplicate_data(spark, valid_df):
             "_rn",
             F.row_number().over(window_spec)
         )
-        .filter(F.col("_rn") == 1)
+        .filter(
+            F.col("_rn") == 1
+        )
         .drop("_rn")
     )
 
-    print("Deduplication completed.")
+    print("One occurrence per row_hash selected for Silver.")
 
     return deduplicated_df
 
 
 # ============================================================
-# 6. EXCLUDE EXISTING CLEAN RECORDS
+# 6. EXCLUDE RECORDS ALREADY EXISTING IN SILVER
 # ============================================================
 def exclude_existing_records(spark, deduplicated_df):
 
-    print("STEP 6: CHECKING EXISTING CLEAN RECORDS")
-
-    target_schema = spark.table(CLEAN_TABLE).schema
-
-    target_columns = set(target_schema.fieldNames())
-
-    if "row_hash" not in target_columns:
-        raise ValueError(
-            "The clean table must contain row_hash."
-        )
+    print("STEP 6: CHECKING EXISTING SILVER RECORDS")
 
     existing_hashes = (
         spark.table(CLEAN_TABLE)
         .select("row_hash")
-        .filter(F.col("row_hash").isNotNull())
+        .filter(
+            F.col("row_hash").isNotNull()
+            & (F.trim(F.col("row_hash")) != "")
+        )
         .distinct()
+        .persist(StorageLevel.MEMORY_AND_DISK)
     )
 
-    new_records = deduplicated_df.join(
-        existing_hashes,
-        on="row_hash",
-        how="left_anti"
+    # Materialize the existing Silver snapshot.
+    existing_hashes.count()
+
+    # Exclude every record whose hash already exists in Silver.
+    new_records = (
+        deduplicated_df
+        .join(
+            existing_hashes,
+            on="row_hash",
+            how="left_anti"
+        )
+        .persist(StorageLevel.MEMORY_AND_DISK)
     )
 
-    print("Existing clean records excluded.")
+    new_count = new_records.count()
 
-    return new_records
+    print(f"EXISTING SILVER HASHES: {existing_hashes.count()}")
+    print(f"NEW RECORDS FOR SILVER: {new_count}")
 
-
+    return new_records, existing_hashes
 # ============================================================
 # 7. LOAD VALID AIRCRAFT DATA
 # ============================================================
@@ -454,56 +470,6 @@ def load_clean_data(spark, new_records):
     print("Valid records inserted into clean table.")
 
     return None
-
-
-# ============================================================
-# 8. DELETE SUCCESSFULLY LOADED DIRTY RECORDS
-# ============================================================
-def delete_cleaned_dirty_rows(spark, *dataframes):
-
-    print("REMOVING SUCCESSFULLY LOADED DIRTY RECORDS")
-
-    clean_hashes = (
-        spark.table(CLEAN_TABLE)
-        .select("row_hash")
-        .filter(F.col("row_hash").isNotNull())
-        .distinct()
-    )
-
-    combined_hashes = dataframes[0].select("row_hash")
-
-    for df in dataframes[1:]:
-
-        combined_hashes = combined_hashes.unionByName(
-            df.select("row_hash")
-        )
-
-    valid_hashes = (
-        combined_hashes
-        .filter(F.col("row_hash").isNotNull())
-        .distinct()
-    )
-
-    loaded_hashes = valid_hashes.join(
-        clean_hashes,
-        on="row_hash",
-        how="inner"
-    )
-
-    loaded_hashes.createOrReplaceTempView(
-        "successfully_loaded_hashes"
-    )
-
-    spark.sql(f"""
-        DELETE FROM {DIRTY_TABLE} d
-        WHERE EXISTS (
-            SELECT 1
-            FROM successfully_loaded_hashes v
-            WHERE v.row_hash = d.row_hash
-        )
-    """)
-
-    print("Successfully loaded dirty records removed.")
 
 # ============================================================
 # 2. CONVERT DIRTY DATA INTO EXPECTED DATA TYPES
@@ -793,43 +759,59 @@ def clean_dirty_data():
         )
 
         # ====================================================
-        # STEP 6: EXCLUDE EXISTING CLEAN RECORDS
+        # STEP 6: EXCLUDE EXISTING SILVER RECORDS
         # ====================================================
 
-        new_records = exclude_existing_records(
+        new_records, existing_hashes = exclude_existing_records(
             spark,
             deduplicated_df
         )
 
-        # ====================================================
-        # STEP 7: LOAD VALID RECORDS INTO CLEAN TABLE
-        # ====================================================
+        try:
 
-        # Recheck inside Spark because dirty/Silver data can change after
-        # the Trino sensor succeeds but before this task starts.
-        if new_records.limit(1).count() > 0:
-            load_clean_data(
-                spark,
-                new_records
-            )
-        else:
-            print(
-                "No new records remain eligible for Silver. "
-                "Skipping the empty insert."
-            )
+            # ====================================================
+            # STEP 7: LOAD NEW RECORDS INTO SILVER
+            # ====================================================
 
-        # ====================================================
-        # STEP 8: DELETE ONLY SUCCESSFULLY LOADED RECORDS
-        # ====================================================
+            print("=" * 60)
+            print("LOADING NEW RECORDS INTO SILVER")
+            print("=" * 60)
 
-        print("=" * 60)
-        print("REMOVING SUCCESSFULLY LOADED DIRTY RECORDS")
-        print("=" * 60)
+            new_count = new_records.count()
 
-        delete_cleaned_dirty_rows(
-            spark,
-            deduplicated_df
-        )
+            if new_count > 0:
+
+                load_clean_data(
+                    spark,
+                    new_records
+                )
+
+                print(
+                    f"SUCCESSFULLY INSERTED {new_count} "
+                    "RECORDS INTO SILVER."
+                )
+
+                print(
+                    "DIRTY DATA PRESERVED. "
+                    "NO RECORDS WILL BE DELETED FROM DIRTY TABLE."
+                )
+
+            else:
+
+                print("=" * 60)
+                print("NO NEW RECORDS FOR SILVER")
+                print("=" * 60)
+
+                print(
+                    "All existing Silver hashes are excluded. "
+                    "All Dirty records remain untouched."
+                )
+
+        finally:
+
+            new_records.unpersist()
+            existing_hashes.unpersist()
+
 
         # ====================================================
         # STEP 9: FINAL COUNTS
