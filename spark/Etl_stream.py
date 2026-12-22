@@ -9,7 +9,7 @@ import hashlib
 import argparse
 from airflow.providers.postgres.hooks.postgres import PostgresHook
 from datetime import datetime
-from functools import reduce
+from functools import reduce as functools_reduce
 from minio import Minio
 from pyspark.sql import SparkSession
 from pyspark.sql import functions as F
@@ -166,17 +166,108 @@ expected_types = StructType([
     StructField("position_source", IntegerType(), True)
 ])
 
+def consolidate_dirty_findings(
+    validation_df,
+    dirty_results,
+    expected_columns
+):
+
+    tagged_dfs = []
+
+    for dirty_type, dirty_df in dirty_results:
+
+        if dirty_df is None:
+            continue
+
+        if "__row_id" not in dirty_df.columns:
+            raise ValueError(
+                f"{dirty_type} output is missing __row_id"
+            )
+
+        # Duplicate: only row ID and dirty type
+        if dirty_type == "DUPLICATE":
+
+            tagged = (
+                dirty_df
+                .select("__row_id")
+                .distinct()
+                .withColumn("dirty_type", lit("DUPLICATE"))
+                .withColumn("issue", lit(None).cast("string"))
+                .withColumn("dirty_column", lit(None).cast("string"))
+                .withColumn("dirty_value", lit(None).cast("string"))
+            )
+
+        else:
+
+            tagged = dirty_df.select(
+                "__row_id",
+                *[
+                    col(c) if c in dirty_df.columns
+                    else lit(None).cast("string").alias(c)
+                    for c in ["issue", "dirty_column", "dirty_value"]
+                ]
+            ).withColumn(
+                "dirty_type",
+                lit(dirty_type)
+            )
+
+        tagged_dfs.append(tagged)
+
+    if not tagged_dfs:
+        return None
+
+    combined = functools_reduce(
+        lambda a, b: a.unionByName(b),
+        tagged_dfs
+    )
+
+    # Consolidate findings per original row
+    aggregated = (
+        combined
+        .groupBy("__row_id")
+        .agg(
+            concat_ws(
+                ", ",
+                sort_array(collect_set("dirty_type"))
+            ).alias("dirty_type"),
+
+            concat_ws(
+                " | ",
+                collect_set("issue")
+            ).alias("issue"),
+
+            concat_ws(
+                ", ",
+                collect_set("dirty_column")
+            ).alias("dirty_column"),
+
+            concat_ws(
+                " | ",
+                collect_set("dirty_value")
+            ).alias("dirty_value")
+        )
+    )
+
+    result = (
+        validation_df
+        .join(aggregated, "__row_id", "inner")
+        .select(
+            *expected_columns,
+            "__row_id",
+            "dirty_type",
+            "issue",
+            "dirty_column",
+            "dirty_value"
+        )
+    )
+
+    return result
 def process_live_microbatch(batch_df, spark_batch_id):
 
-    source_files = [
+    source_files = sorted([
         row["source_file"]
-        for row in (
-            batch_df
-            .select("source_file")
-            .distinct()
-            .collect()
-        )
-    ]
+        for row in batch_df.select("source_file").distinct().collect()
+    ])
 
     logging.info(
         "LIVE MICRO-BATCH %s: %s source files",
@@ -321,9 +412,9 @@ def initialize_iceberg_tables(spark, expected_types):
     spark.sql(f"""
         CREATE TABLE IF NOT EXISTS nessie.dirty.dirty_master (
             {dirty_business_columns},
+            dirty_record_id STRING,
             row_hash STRING,
             dirty_type STRING,
-            issue STRING,
             dirty_columns STRING,
             dirty_values STRING,
             source_file STRING,
@@ -436,7 +527,7 @@ def remove_existing_silver_duplicates(
 
         write_dirty_to_minio_master(
             dirty_df=existing_duplicates,
-            dirty_type="DUPLICATE_ROW",
+            dirty_type="DUPLICATE",
             batch_id=batch_id,
             source_file=source_file,
             expected_columns=business_columns,
@@ -749,28 +840,15 @@ def write_dirty_to_postgres(
 
 
 
-def log_duplicate_rows(
-    spark,
-    df,
-    batch_id,
-    expected_types,
-    source_file
-):
 
-    if df is None or df.isEmpty():
-        return df
+def log_duplicate_rows(df, expected_types):
 
     business_cols = expected_types.fieldNames()
+    spark = df.sparkSession
 
-    for c in business_cols:
-        if c not in df.columns:
-            df = df.withColumn(
-                c, lit(None).cast("string")
-            )
-
-    # Generate business record hash
-    df = df.withColumn(
-        "row_hash",
+    # Generate business-based row hash
+    hashed_df = df.withColumn(
+        "_duplicate_row_hash",
         sha2(
             to_json(
                 struct(*[
@@ -782,83 +860,90 @@ def log_duplicate_rows(
         )
     )
 
-    # Count identical records
-    duplicate_hashes = (
-        df.groupBy("row_hash")
-        .count()
-        .filter(col("count") > 1)
-        .select("row_hash")
+    # -----------------------------------------
+    # 1. Check historical duplicates in Dirty Master
+    # -----------------------------------------
+
+    dirty_hashes = (
+        spark.table("nessie.dirty.dirty_master")
+        .select(col("row_hash").alias("_existing_row_hash"))
+        .filter(col("_existing_row_hash").isNotNull())
     )
 
-    duplicate_groups = df.join(
-        duplicate_hashes,
-        on="row_hash",
-        how="inner"
+    # -----------------------------------------
+    # 2. Check historical duplicates in Silver
+    # -----------------------------------------
+
+    silver_hashes = (
+        spark.table("nessie.silver.streaming_clean")
+        .select(col("row_hash").alias("_existing_row_hash"))
+        .filter(col("_existing_row_hash").isNotNull())
     )
 
-    # Identify each additional occurrence
-    duplicate_extras = (
-        duplicate_groups
+    existing_hashes = (
+        dirty_hashes
+        .unionByName(silver_hashes)
+        .distinct()
+    )
+
+    # -----------------------------------------
+    # 3. Match current records against history
+    # -----------------------------------------
+
+    historical_duplicates = (
+        hashed_df
+        .join(
+            existing_hashes,
+            hashed_df["_duplicate_row_hash"]
+            == existing_hashes["_existing_row_hash"],
+            "left_semi"
+        )
+        .select("__row_id")
+    )
+
+    # -----------------------------------------
+    # 4. Detect duplicates inside current file
+    # -----------------------------------------
+
+    current_duplicates = (
+        hashed_df
         .withColumn(
             "_duplicate_number",
             row_number().over(
-                Window.partitionBy("row_hash").orderBy(
-                    *[
-                        col(c).asc_nulls_first()
-                        for c in business_cols
-                    ]
-                )
+                Window.partitionBy("_duplicate_row_hash")
+                .orderBy(col("__row_id"))
             )
         )
         .filter(col("_duplicate_number") > 1)
-        .withColumn(
-            "dirty_column",
-            lit("ALL_BUSINESS_COLUMNS")
-        )
-        .withColumn(
-            "dirty_value",
-            to_json(
-                struct(*[
-                    col(c).cast("string").alias(c)
-                    for c in business_cols
-                ])
-            )
-        )
+        .select("__row_id")
     )
 
-    # Save ALL additional duplicate occurrences
-    if not duplicate_extras.isEmpty():
+    # -----------------------------------------
+    # 5. Combine all duplicate IDs
+    # -----------------------------------------
 
-        write_dirty_to_minio_master(
-            dirty_df=duplicate_extras,
-            dirty_type="DUPLICATE_ROW",
-            batch_id=batch_id,
-            source_file=source_file,
-            expected_columns=business_cols,
-            preserve_occurrences=True
-        )
+    duplicate_ids = (
+        historical_duplicates
+        .unionByName(current_duplicates)
+        .distinct()
+        .withColumn("dirty_type", lit("DUPLICATE"))
+    )
 
-        logging.warning(
-            "Duplicate occurrences saved to Dirty Master."
-        )
+    return duplicate_ids
 
-    # Retain exactly one record per business record
-    clean_df = df.dropDuplicates(business_cols)
-
-    return clean_df.drop("row_hash")
 
 
 def log_null_values_to_kafka(batch_df, batch_id, kafka_bootstrap_servers, topic):
 
     expected_columns = expected_types.fieldNames()
 
-    df = batch_df.select(*[c for c in expected_columns if c in batch_df.columns])
+    df = batch_df.select(*[c for c in expected_columns if c in batch_df.columns], "__row_id")
 
     for col_name in expected_columns:
         if col_name not in df.columns:
             df = df.withColumn(col_name, lit(None))
 
-    df = df.select(*expected_columns)
+    df = df.select(*expected_columns, "__row_id")
 
     null_patterns = ["", "NULL", "null", "none", "NaN", "nan",
                      "Nan", "NA", "N/A", "n/a", "na"]
@@ -902,7 +987,7 @@ def log_null_values_to_kafka(batch_df, batch_id, kafka_bootstrap_servers, topic)
         lit("NULL")
     )
 
-    null_rows = null_rows.select(*expected_columns, "dirty_column", "dirty_value")
+    null_rows = null_rows.select(*expected_columns, "__row_id", "dirty_column", "dirty_value")
 
     # ✅ Convert row to JSON
     kafka_df = null_rows.selectExpr(
@@ -933,14 +1018,14 @@ def log_negative_values_to_kafka(
 
     expected_columns = expected_types.fieldNames()
 
-    df = batch_df.select(*[c for c in expected_columns if c in batch_df.columns])
+    df = batch_df.select(*[c for c in expected_columns if c in batch_df.columns], "__row_id")
 
     # Add missing columns
     for col_name in expected_columns:
         if col_name not in df.columns:
             df = df.withColumn(col_name, lit(None))
 
-    df = df.select(*expected_columns)
+    df = df.select(*expected_columns, "__row_id")
 
     # Automatically detect numeric columns from expected schema
     numeric_types = (
@@ -997,6 +1082,7 @@ def log_negative_values_to_kafka(
 
     negative_rows = negative_rows.select(
         *expected_columns,
+        "__row_id",
         "dirty_column",
         "dirty_value"
     )
@@ -1052,13 +1138,13 @@ def detect_special_chars_to_kafka(
     skip_columns = skip_columns or []
     expected_columns = expected_types.fieldNames()
 
-    df = batch_df.select(*[c for c in expected_columns if c in batch_df.columns])
+    df = batch_df.select(*[c for c in expected_columns if c in batch_df.columns], "__row_id")
 
     for col_name in expected_columns:
         if col_name not in df.columns:
             df = df.withColumn(col_name, lit(None))
 
-    df = df.select(*expected_columns)
+    df = df.select(*expected_columns, "__row_id")
 
     allowed_pattern = r"^(?:[a-zA-Z0-9\s.,;:()_/]|(?<!\s)-(?!\s))+$"
     edge_pattern = r"^[^a-zA-Z0-9]|[^a-zA-Z0-9]$"
@@ -1114,11 +1200,31 @@ def detect_special_chars_to_kafka(
     bad_df = (
         df_with_issues
         .filter(col("issue") != "")
-        .withColumn("dirty_column", col("issue"))
+        .withColumn(
+            "dirty_column",
+            concat_ws(
+                ", ",
+                *[
+                    when(
+                        col(c).isNotNull() &
+                        (
+                            col(c).rlike(special_pattern) |
+                            col(c).rlike(edge_pattern) |
+                            (~col(c).rlike(allowed_pattern))
+                        ),
+                        lit(c)
+                    )
+                    for c in string_columns
+                    if c not in skip_columns
+                ]
+            )
+        )
         .withColumn("dirty_value", col("bad_value"))
     )
+
     bad_df = bad_df.select(
         *expected_columns,
+        "__row_id",
         "dirty_column",
         "dirty_value"
     )
@@ -1607,6 +1713,7 @@ def fix_data_types_with_kafka_logging(
         # keep only original columns
         dirty_df = dirty_df.select(
             *expected_types.fieldNames(),
+            "__row_id",
             "dirty_column",
             "dirty_value"
             
@@ -1695,141 +1802,135 @@ def enforce_expected_schema(df, expected_types):
 
 def write_dirty_to_minio_master(
     dirty_df,
-    dirty_type,
-    batch_id,
-    source_file,
-    expected_columns,
+    dirty_type=None,
+    batch_id=None,
+    source_file=None,
+    expected_columns=None,
     preserve_occurrences=False
 ):
+
     target_table = "nessie.dirty.dirty_master"
 
     if dirty_df is None:
         return
 
-    # Ensure all business columns exist
+    # Generate unique ID for each dirty occurrence
+    dirty_df = dirty_df.withColumn(
+        "dirty_record_id",
+        F.expr("uuid()")
+    )
+
+    if expected_columns is None:
+        expected_columns = expected_types.fieldNames()
+
+    # Ensure business columns exist
     for c in expected_columns:
         if c not in dirty_df.columns:
             dirty_df = dirty_df.withColumn(
-                c, lit(None).cast("string")
+                c,
+                lit(None).cast("string")
             )
         else:
             dirty_df = dirty_df.withColumn(
-                c, col(c).cast("string")
+                c,
+                col(c).cast("string")
             )
 
-    # Ensure metadata columns exist
-    for c in ["dirty_column", "dirty_value"]:
-        if c not in dirty_df.columns:
-            dirty_df = dirty_df.withColumn(
-                c, lit(None).cast("string")
-            )
-
-    # Build event identity
-    hash_fields = [
-        col(c).alias(c)
-        for c in expected_columns
-    ]
-
-    hash_fields.append(lit(dirty_type).alias("dirty_type"))
-
-    if preserve_occurrences:
-        hash_fields.extend([
-            lit(str(source_file)).alias("source_file"),
-            lit(str(batch_id)).alias("batch_id"),
-            col("_duplicate_number").cast("long").alias(
-                "duplicate_occurrence"
-            )
-        ])
-
-    dirty_df = (
-        dirty_df
-        .withColumn(
-            "row_hash",
-            sha2(to_json(struct(*hash_fields)), 256)
+    # Determine dirty type
+    if "dirty_type" not in dirty_df.columns:
+        dirty_df = dirty_df.withColumn(
+            "dirty_type",
+            lit(dirty_type or "UNKNOWN")
         )
-        .withColumn("dirty_type", lit(dirty_type))
-        .withColumn(
-            "issue",
-            concat(
-                lit("Invalid value in column: "),
-                coalesce(col("dirty_column"), lit("UNKNOWN")),
-                lit(" | Value: "),
-                coalesce(col("dirty_value"), lit("NULL"))
-            )
-        )
-        .withColumn(
+
+    # Preserve validation details
+    if "dirty_column" in dirty_df.columns:
+        dirty_df = dirty_df.withColumn(
             "dirty_columns",
             col("dirty_column").cast("string")
         )
-        .withColumn(
+    elif "dirty_columns" not in dirty_df.columns:
+        dirty_df = dirty_df.withColumn(
+            "dirty_columns",
+            lit(None).cast("string")
+        )
+
+    if "dirty_value" in dirty_df.columns:
+        dirty_df = dirty_df.withColumn(
             "dirty_values",
             col("dirty_value").cast("string")
         )
+    elif "dirty_values" not in dirty_df.columns:
+        dirty_df = dirty_df.withColumn(
+            "dirty_values",
+            lit(None).cast("string")
+        )
+
+    # DUPLICATE-ONLY: metadata details must remain NULL
+    dirty_df = (
+        dirty_df
+        .withColumn(
+            "dirty_columns",
+            when(
+                col("dirty_type") == "DUPLICATE",
+                lit(None).cast("string")
+            ).otherwise(col("dirty_columns"))
+        )
+        .withColumn(
+            "dirty_values",
+            when(
+                col("dirty_type") == "DUPLICATE",
+                lit(None).cast("string")
+            ).otherwise(col("dirty_values"))
+        )
+    )
+
+    # Generate row hash
+    dirty_df = dirty_df.withColumn(
+        "row_hash",
+        sha2(
+            to_json(
+                struct(*[
+                    col(c).alias(c)
+                    for c in expected_columns
+                ])
+            ),
+            256
+        )
+    )
+
+    # Additional metadata
+    dirty_df = (
+        dirty_df
         .withColumn("source_file", lit(str(source_file)))
         .withColumn("batch_id", lit(str(batch_id)))
         .withColumn("logged_at", current_timestamp())
     )
 
-    # Remove repeated event IDs only.
-    # Duplicate occurrences have different event IDs.
-    dirty_df = dirty_df.dropDuplicates(["row_hash"])
+    master_columns = expected_columns + [
+        "dirty_record_id",
+        "row_hash",
+        "dirty_type",
+        "dirty_columns",
+        "dirty_values",
+        "source_file",
+        "batch_id",
+        "logged_at"
+    ]
 
-    existing_hashes = (
-        spark.table(target_table)
-        .select("row_hash")
-        .where(col("row_hash").isNotNull())
+    dirty_master_df = dirty_df.select(*master_columns)
+
+    dirty_master_df.write \
+        .format("iceberg") \
+        .mode("append") \
+        .saveAsTable(target_table)
+
+    logging.info(
+        "Inserted %s %s records into Dirty Master.",
+        dirty_master_df.count(),
+        dirty_type or "consolidated"
     )
 
-    new_dirty_df = (
-        dirty_df
-        .join(
-            existing_hashes,
-            on="row_hash",
-            how="left_anti"
-        )
-        .persist(StorageLevel.MEMORY_AND_DISK)
-    )
-
-    try:
-        if new_dirty_df.isEmpty():
-            logging.info(
-                "No new dirty events: %s",
-                dirty_type
-            )
-            return
-
-        master_columns = expected_columns + [
-            "row_hash",
-            "dirty_type",
-            "issue",
-            "dirty_columns",
-            "dirty_values",
-            "source_file",
-            "batch_id",
-            "logged_at"
-        ]
-
-        dirty_master_df = new_dirty_df.select(
-            *master_columns
-        )
-
-        (
-            dirty_master_df.write
-            .format("iceberg")
-            .mode("append")
-            .saveAsTable(target_table)
-        )
-
-        logging.info(
-            "Inserted %s dirty records into Dirty Master: %s",
-            new_dirty_df.count(),
-            dirty_type
-        )
-
-    finally:
-        new_dirty_df.unpersist()
-
-    
 def run_streaming_etl_microbatch(
     spark,
     batch_df,
@@ -1900,140 +2001,159 @@ def run_streaming_etl_microbatch(
         )
 
         # =====================================================
-        # 4. DUPLICATE DETECTION
+        # 4. ASSIGN ORIGINAL ROW ID
         # =====================================================
 
-        stage_start = time.perf_counter()
+        expected_columns = expected_types.fieldNames()
 
-        df = log_duplicate_rows(
-            spark=spark,
-            df=df,
-            batch_id=batch_id,
-            expected_types=expected_types,
-            source_file=source_file
+        validation_df = (
+            df
+            .withColumn(
+                "__row_id",
+                monotonically_increasing_id()
+            )
+            .persist(StorageLevel.MEMORY_AND_DISK)
         )
 
-        log_stage_time("DUPLICATE DETECTION", stage_start, batch_id)
+        dirty_results = []
 
-        # =====================================================
-        # 5. TYPE FIXING + TYPE ERRORS
-        # =====================================================
+        try:
 
-        stage_start = time.perf_counter()
+            # =================================================
+            # 5. DUPLICATE DETECTION
+            # =================================================
 
-        result = fix_data_types_with_kafka_logging(
-            spark,
-            df,
-            expected_types,
-            customer_id_col,
-            kafka_bootstrap_servers,
-            "dirty-type-events",
-            source_file
-        )
+            duplicate_dirty = log_duplicate_rows(
+                df=validation_df,
+                expected_types=expected_types
+            )
 
-        write_dirty_to_minio_master(
-            dirty_df=result["dirty_df"],
-            dirty_type="TYPE_CONVERSION",
-            batch_id=batch_id,
-            source_file=source_file,
-            expected_columns=expected_types.fieldNames()
-        )
+            dirty_results.append((
+                "DUPLICATE",
+                duplicate_dirty
+            ))
 
-        df = result["clean_df"]
+            # =================================================
+            # 6. TYPE CONVERSION
+            # =================================================
 
-        log_stage_time("TYPE_CONVERSION + DIRTY MASTER", stage_start, batch_id)
-        # =====================================================
-        # 6. NULL VALUE DETECTION
-        # =====================================================
+            result = fix_data_types_with_kafka_logging(
+                spark,
+                validation_df,
+                expected_types,
+                customer_id_col,
+                kafka_bootstrap_servers,
+                "dirty-type-events",
+                source_file
+            )
 
-        stage_start = time.perf_counter()
+            dirty_results.append((
+                "TYPE_CONVERSION",
+                result["dirty_df"]
+            ))
 
-        result = log_null_values_to_kafka(
-            batch_df=df,
-            batch_id=batch_id,
-            kafka_bootstrap_servers=kafka_bootstrap_servers,
-            topic="dirty-null-values"
-        )
+            # =================================================
+            # 7. NULL VALUE
+            # =================================================
 
-        write_dirty_to_minio_master(
-            dirty_df=result["dirty_df"],
-            dirty_type="NULL_VALUE",
-            batch_id=batch_id,
-            source_file=source_file,
-            expected_columns=expected_types.fieldNames()
-        )
+            result = log_null_values_to_kafka(
+                batch_df=validation_df,
+                batch_id=batch_id,
+                kafka_bootstrap_servers=kafka_bootstrap_servers,
+                topic="dirty-null-values"
+            )
 
-        df = result["clean_df"]
+            dirty_results.append((
+                "NULL_VALUE",
+                result["dirty_df"]
+            ))
 
-        log_stage_time("NULL_VALUE + DIRTY MASTER", stage_start, batch_id)
+            # =================================================
+            # 8. NEGATIVE VALUE
+            # =================================================
 
-        # =====================================================
-        # 7. NEGATIVE VALUE DETECTION
-        # =====================================================
+            result = log_negative_values_to_kafka(
+                batch_df=validation_df,
+                batch_id=batch_id,
+                kafka_bootstrap_servers=kafka_bootstrap_servers,
+                topic="dirty-negative-values",
+                source_file=source_file,
+                project_name="sales_etl"
+            )
 
-        stage_start = time.perf_counter()
+            dirty_results.append((
+                "NEGATIVE_VALUE",
+                result["dirty_df"]
+            ))
 
-        result = log_negative_values_to_kafka(
-            batch_df=df,
-            batch_id=batch_id,
-            kafka_bootstrap_servers=kafka_bootstrap_servers,
-            topic="dirty-negative-values",
-            source_file=source_file,
-            project_name="sales_etl"
-        )
+            # =================================================
+            # 9. SPECIAL CHARACTER
+            # =================================================
 
-        write_dirty_to_minio_master(
-            dirty_df=result["dirty_df"],
-            dirty_type="NEGATIVE_VALUE",
-            batch_id=batch_id,
-            source_file=source_file,
-            expected_columns=expected_types.fieldNames()
-        )
+            result = detect_special_chars_to_kafka(
+                batch_df=validation_df,
+                batch_id=batch_id,
+                kafka_bootstrap_servers=kafka_bootstrap_servers,
+                topic="dirty-special-chars",
+                source_file=source_file,
+                customer_id_col=customer_id_col,
+                skip_columns=None
+            )
 
-        df = result["clean_df"]
+            validation_cache = result["validation_cache"]
 
-        log_stage_time("NEGATIVE_VALUE + DIRTY MASTER", stage_start, batch_id)
+            dirty_results.append((
+                "SPECIAL_CHARACTER",
+                result["dirty_df"]
+            ))
 
-        # SPECIAL CHARACTER DETECTION
+            # =================================================
+            # 10. CONSOLIDATE ALL DIRTY FINDINGS
+            # =================================================
 
-        stage_start = time.perf_counter()
+            consolidated_dirty = consolidate_dirty_findings(
+                validation_df=validation_df,
+                dirty_results=dirty_results,
+                expected_columns=expected_columns
+            )
 
-        logging.info(
-            "[PERFORMANCE] Starting SPECIAL_CHARACTER validation"
-        )
+            # =================================================
+            # 11. SINGLE DIRTY MASTER WRITE
+            # =================================================
 
-        result = detect_special_chars_to_kafka(
-            batch_df=df,
-            batch_id=batch_id,
-            kafka_bootstrap_servers=kafka_bootstrap_servers,
-            topic="dirty-special-chars",
-            source_file=source_file,
-            customer_id_col=customer_id_col,
-            skip_columns=None
-        )
-        validation_cache = result["validation_cache"]
+            if consolidated_dirty is not None:
 
-        log_stage_time(
-            "SPECIAL_CHARACTER detection + Kafka write",
-            stage_start
-        )
+                write_dirty_to_minio_master(
+                    dirty_df=consolidated_dirty,
+                    batch_id=batch_id,
+                    source_file=source_file,
+                    expected_columns=expected_columns
+                )
 
-        stage_start = time.perf_counter()
+                # Remove all dirty rows from Silver
+                dirty_ids = (
+                    consolidated_dirty
+                    .select("__row_id")
+                    .distinct()
+                )
 
-        write_dirty_to_minio_master(
-            dirty_df=result["dirty_df"],
-            dirty_type="SPECIAL_CHARACTER",
-            batch_id=batch_id,
-            source_file=source_file,
-            expected_columns=expected_types.fieldNames()
-        )
+                df = (
+                    validation_df
+                    .join(
+                        dirty_ids,
+                        "__row_id",
+                        "left_anti"
+                    )
+                    .drop("__row_id")
+                )
 
-        log_stage_time(
-            "SPECIAL_CHARACTER Iceberg write",
-            stage_start
-        )
+            else:
 
-        df = result["clean_df"]
+                df = validation_df.drop("__row_id")
+
+        finally:
+
+            validation_df.unpersist()
 
         
         # ==========================================
