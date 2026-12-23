@@ -92,4 +92,4 @@ realtime-aviation-pipeline/
 
 ## Author
 
-[John Michael C. Pascua]
+John Michael C. Pascua
