@@ -70,7 +70,7 @@ AVRO_SCHEMA_STR = json.dumps(AVRO_SCHEMA)
 
 AVRO_TOPIC = os.getenv(
     "AVRO_TOPIC",
-    "sales_topic_avro"
+    "opensky_flights"
 )
 
 SCHEMA_REGISTRY_URL = os.getenv(
