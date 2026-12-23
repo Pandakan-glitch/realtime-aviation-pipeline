@@ -4,7 +4,7 @@ An end-to-end data engineering project that streams flight data through Kafka, p
 
 ## Architecture
 
-![Architecture](docs/architecture.png)
+![Architecture](docs/data_flow_and_architecture_diagram.drawio.png)
 
 ## Data Flow
 
