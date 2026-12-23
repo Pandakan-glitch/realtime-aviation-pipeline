@@ -1,36 +1,63 @@
 # Real-Time Aviation Data Pipeline
 
-An end-to-end data engineering project that streams flight data through Kafka, processes it with Spark, stores it as Apache Iceberg tables in MinIO, models it with dbt, and queries it through Trino. Airflow handles orchestration and Docker Compose runs the services.
+An end-to-end real-time data engineering pipeline that ingests aviation data, processes streaming records, and transforms them into analytics-ready datasets.
 
-## Architecture
+The pipeline uses **Apache Kafka** for data ingestion, **Apache Spark** for stream processing, and **Apache Iceberg** for managing lakehouse tables stored in **MinIO**. Data transformations are handled by **dbt**, queried through **Trino**, and orchestrated using **Apache Airflow**.
 
-![Architecture](docs/data_flow_and_architecture_diagram.drawio.png)
+The entire infrastructure runs through Docker Compose.
 
-## Tech Stack
+## Architecture & Data Flow
 
-| Layer | Tool |
+![Architecture and Data Flow](docs/data_flow_and_architecture_diagram.drawio.png)
+
+### Pipeline Overview
+
+1. **Data Ingestion** – Python producer retrieves aviation data and publishes records to Kafka.
+2. **Data Landing** – Kafka Connect writes incoming records to MinIO in Parquet format.
+3. **Stream Processing** – Apache Spark processes incoming data, performs data validation, and separates clean and rejected records.
+4. **Data Lakehouse** – Apache Iceberg manages the Silver and Dirty datasets stored in MinIO.
+5. **Data Transformation** – dbt transforms validated datasets into analytics-ready Gold models.
+6. **Query & Analytics** – Trino provides SQL access to the Iceberg tables.
+7. **Orchestration** – Airflow coordinates pipeline execution, monitoring, and recovery workflows.
+
+## Technology Stack
+
+| Category | Technology | Purpose |
+|---|---|---|
+| Programming | Python | Data ingestion and processing logic |
+| Message Broker | Apache Kafka | Real-time event streaming |
+| Data Integration | Kafka Connect | Kafka-to-storage ingestion |
+| Processing Engine | Apache Spark | Stream processing and data quality |
+| Object Storage | MinIO | Data lake storage |
+| Table Format | Apache Iceberg | Lakehouse table management |
+| Catalog | Project Nessie | Iceberg catalog and version management |
+| Transformation | dbt | SQL-based data modeling |
+| Query Engine | Trino | Distributed SQL queries |
+| Orchestration | Apache Airflow | Workflow scheduling and monitoring |
+| Infrastructure | Docker Compose | Containerized environment |
+| SQL Client | DBeaver | Database exploration and validation |
+
+## Data Lakehouse Architecture
+
+The pipeline organizes data into the following logical layers:
+
+| Layer | Description |
 |---|---|
-| Language | Python |
-| Streaming | Apache Kafka |
-| Processing | Apache Spark |
-| Storage | MinIO |
-| Table format | Apache Iceberg |
-| Transformation | dbt |
-| Query engine | Trino |
-| Orchestration | Apache Airflow |
-| Infrastructure | Docker Compose |
-| Database client | DBeaver |
+| Raw / Landing | Original ingested records stored in Parquet format |
+| Silver | Validated, cleaned, and deduplicated aviation records |
+| Dirty | Invalid, rejected, and duplicate records retained for inspection |
+| Gold | Analytics-ready datasets generated through dbt |
 
 ## Repository Structure
 
-```
+```text
 realtime-aviation-pipeline/
-├── dags/           # Airflow DAGs
-├── producer/       # Kafka producer
-├── spark/          # Spark ETL job
-├── dbt-project/    # dbt models and config
-├── docker/         # Dockerfile, Compose file, sample configs
-├── docs/           # Diagrams and screenshots
+├── dags/               # Airflow DAGs and orchestration
+├── producer/           # Python Kafka producer
+├── spark/              # Spark streaming and ETL jobs
+├── dbt-project/        # dbt models and configuration
+├── docker/             # Dockerfiles and Compose configuration
+├── docs/               # Architecture diagrams and screenshots
 ├── .gitignore
 └── README.md
 ```
@@ -39,57 +66,100 @@ realtime-aviation-pipeline/
 
 ### Prerequisites
 
-- Docker and Docker Compose
-- Python [version]
-- [API key for the data source, if required]
+- Docker Desktop
+- Docker Compose
+- Python (required version specified in project configuration)
+- Aviation data source API access, if required
 
-### Setup
+### Installation
 
-1. Clone the repository:
-   ```bash
-   git clone https://github.com/[username]/realtime-aviation-pipeline.git
-   cd realtime-aviation-pipeline
-   ```
-2. Copy `dbt-project/profiles.yml.example` to `dbt-project/profiles.yml` and fill in your own values.
-3. Start the services:
-   ```bash
-   docker compose -f docker/docker-compose.yaml up -d --build
-   ```
-4. Install the producer dependencies and run it:
-   ```bash
-   pip install -r producer/requirements.txt
-   python producer/kafka_producer.py
-   ```
-5. Open the Airflow UI at `http://localhost:[port]` and enable the DAGs.
+**1. Clone the repository**
 
-## Screenshots
+```bash
+git clone https://github.com/Pandakan-glitch/realtime-aviation-pipeline.git
 
-### Airflow DAG Graph
+cd realtime-aviation-pipeline
+```
+
+**2. Configure dbt**
+
+Copy the example profile configuration:
+
+```bash
+cp dbt-project/profiles.yml.example dbt-project/profiles.yml
+```
+
+Update the connection settings according to your local environment.
+
+**3. Start the infrastructure**
+
+```bash
+docker compose -f docker/docker-compose.yaml up -d --build
+```
+
+**4. Install producer dependencies**
+
+```bash
+pip install -r producer/requirements.txt
+```
+
+**5. Start the producer**
+
+```bash
+python producer/kafka_producer.py
+```
+
+**6. Access the services**
+
+Open the corresponding service interfaces using the ports configured in Docker Compose.
+
+## Pipeline Screenshots
+
+### Airflow – DAG Execution
+
 ![Airflow DAG Graph](docs/screenshots/airflow-dag-graph.png)
 
-### Airflow Logs
+### Airflow – Execution Logs
+
 ![Airflow Logs](docs/screenshots/airflow-logs.png)
 
-### MinIO: Dirty Data
+### MinIO – Dirty Data Layer
+
 ![MinIO Dirty](docs/screenshots/minio-dirty.png)
 
-### MinIO: Gold Layer
+### MinIO – Gold Data Layer
+
 ![MinIO Gold](docs/screenshots/minio-gold.png)
 
-### Trino Query Plan
-![Trino Plan](docs/screenshots/trino-plan.png)
+### Trino – Query Execution Plan
 
-### Fact Table
-![Fact Table](docs/screenshots/dbeaver-fact.png)
+![Trino Query Plan](docs/screenshots/trino-plan.png)
 
-### Snapshots
-![Snapshots](docs/screenshots/dbeaver-snapshots.png)
+### DBeaver – Gold Fact Table
 
-## Challenges and Learnings
+![Gold Fact Table](docs/screenshots/dbeaver-fact.png)
 
-- [A problem you hit and how you solved it]
-- [Something you learned]
+### Apache Iceberg – Snapshot History
+
+![Iceberg Snapshots](docs/screenshots/dbeaver-snapshots.png)
+
+## Engineering Challenges & Learnings
+
+Some of the engineering challenges addressed during development include:
+
+- **Streaming reliability:** Implementing ingestion monitoring and recovery workflows to handle interruptions in data collection.
+- **Data quality management:** Separating invalid records from clean datasets instead of silently discarding problematic data.
+- **Duplicate handling:** Implementing record hashing and deduplication to prevent duplicate records from entering downstream datasets.
+- **Lakehouse management:** Working with Apache Iceberg tables, metadata, snapshots, and object storage.
+- **Resource optimization:** Configuring Spark execution resources to operate within the available local development environment.
+- **Workflow orchestration:** Coordinating ingestion, processing, validation, and downstream transformations through Airflow.
 
 ## Author
 
-John Michael C. Pascua
+**John Michael C. Pascua**
+
+Aspiring Data Engineer
+
+- GitHub: [Pandakan-glitch](https://github.com/Pandakan-glitch)
+- Portfolio: [Personal Portfolio](YOUR_PORTFOLIO_URL)
+- LinkedIn: [LinkedIn Profile](YOUR_LINKEDIN_URL)
