@@ -6,17 +6,6 @@ An end-to-end data engineering project that streams flight data through Kafka, p
 
 ![Architecture](docs/data_flow_and_architecture_diagram.drawio.png)
 
-## Data Flow
-
-![Data Flow](docs/data-flow.png)
-
-1. **Ingest:** `producer/kafka_producer.py` reads flight data from [data source] and publishes it to the Kafka topic `[topic name]`.
-2. **Process:** `spark/Etl_stream.py` consumes the topic, then cleans and validates the records.
-3. **Store:** Results are written to Apache Iceberg tables in MinIO. Invalid records go to [dirty bucket/path] and curated data to [gold bucket/path].
-4. **Model:** dbt builds fact tables and snapshots.
-5. **Query:** Trino queries the data, explored here with DBeaver.
-6. **Orchestrate:** Airflow DAGs schedule and monitor the jobs.
-
 ## Tech Stack
 
 | Layer | Tool |
