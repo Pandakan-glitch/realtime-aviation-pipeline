@@ -190,7 +190,7 @@ def register_hive_external_table():
         WITH (
             format = 'PARQUET',
             external_location =
-                's3a://raw-data/Streaming/landing_parquet/sales_topic_avro/',
+                's3a://raw-data/Streaming/landing_parquet/opensky_flights/',
             partitioned_by = ARRAY['partition']
         )
         """,
@@ -1077,3 +1077,4 @@ with DAG(
     api_check >> spark_stream
 
     wait_kafka >> monitor
+
