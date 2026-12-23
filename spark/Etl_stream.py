@@ -48,7 +48,7 @@ parser.add_argument(
 
 parser.add_argument(
     '--topic',
-    default='sales_topic_avro'
+    default='opensky_flights'
 )
 
 args = parser.parse_args()
@@ -599,7 +599,7 @@ def create_daily_clean_table(table_name, expected_types):
     hook.run(create_sql)
 
 MINIO_BRONZE_PATH = (
-    "s3a://raw-data/Streaming/landing_parquet/sales_topic_avro/"
+    "s3a://raw-data/Streaming/landing_parquet/opensky_flights/"
 )
 
 def get_source_data(spark, execution_date=None, force_from_raw=False):
