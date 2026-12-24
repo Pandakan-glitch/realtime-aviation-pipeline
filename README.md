@@ -98,6 +98,7 @@ Copy the example dbt profile configuration to profiles.yml:
 cp dbt-profiles/profiles.yml.example dbt-profiles/profiles.yml
 ```
 ```bash
+# Windows PowerShell
 Copy-Item dbt-profiles\profiles.yml.example dbt-profiles\profiles.yml
 ```
 **4. Build and start the infrastructure**
