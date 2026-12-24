@@ -89,7 +89,7 @@ cp .env.example .env
 
 # Windows PowerShell
 Copy-Item .env.example .env
-
+```
 **3. Configure dbt**
 
 Copy the example dbt profile configuration and update the Trino connection settings.
