@@ -235,29 +235,47 @@ services:
       - "2181:2181"
     restart: always
 
+  
   kafka:
     image: confluentinc/cp-kafka:7.5.0
     container_name: kafka
     mem_limit: 1280m
     cpus: 1.0
     hostname: kafka
+
     depends_on:
-      - zookeeper
+      zookeeper:
+        condition: service_started
+
     ports:
-      - "9092:9092"
+      - "9092:29092"
+
     environment:
       KAFKA_BROKER_ID: 1
       KAFKA_ZOOKEEPER_CONNECT: zookeeper:2181
-      KAFKA_LISTENER_SECURITY_PROTOCOL_MAP: PLAINTEXT:PLAINTEXT
-      KAFKA_LISTENERS: PLAINTEXT://0.0.0.0:9092
-      KAFKA_ADVERTISED_LISTENERS: PLAINTEXT://kafka:9092
-      KAFKA_INTER_BROKER_LISTENER_NAME: PLAINTEXT
+
+      # Internal and external listeners
+      KAFKA_LISTENER_SECURITY_PROTOCOL_MAP: INTERNAL:PLAINTEXT,EXTERNAL:PLAINTEXT
+      KAFKA_LISTENERS: INTERNAL://0.0.0.0:9092,EXTERNAL://0.0.0.0:29092
+      KAFKA_ADVERTISED_LISTENERS: INTERNAL://kafka:9092,EXTERNAL://localhost:9092
+      KAFKA_INTER_BROKER_LISTENER_NAME: INTERNAL
+
       KAFKA_OFFSETS_TOPIC_REPLICATION_FACTOR: 1
       KAFKA_AUTO_CREATE_TOPICS_ENABLE: "true"
-      KAFKA_CREATE_TOPICS: "sales_topic:1:1"
+      KAFKA_CREATE_TOPICS: "opensky_flights:1:1"
+    volumes:
+      - kafka-data:/var/lib/kafka/data
+    healthcheck:
+      test:
+        - CMD-SHELL
+        - kafka-topics --bootstrap-server localhost:9092 --list
+      interval: 10s
+      timeout: 10s
+      retries: 12
+      start_period: 40s
+
     restart: always
 
-  
   kafka-producer:
     build:
       context: .
@@ -271,10 +289,8 @@ services:
     volumes:
       - ./Etl:/app
       - ./opensky-data:/data
-
     environment:
       KAFKA_BOOTSTRAP: kafka:9092
-      KAFKA_TOPIC: sales_topic
       AVRO_TOPIC: opensky_flights
       OPENSKY_CLIENT_ID: ${OPENSKY_CLIENT_ID}
       OPENSKY_CLIENT_SECRET: ${OPENSKY_CLIENT_SECRET}
@@ -282,7 +298,8 @@ services:
     command: python -u /app/kafka_producer.py
 
     depends_on:
-      - kafka
+      kafka:
+        condition: service_healthy
 
     restart: unless-stopped
 
@@ -297,9 +314,14 @@ services:
     cpus: 1.0
 
     depends_on:
-      - kafka
-      - postgres
-      - schema-registry
+      kafka:
+        condition: service_healthy
+
+      schema-registry:
+        condition: service_healthy
+
+      postgres:
+        condition: service_healthy
 
     ports:
       - "8083:8083"
@@ -330,14 +352,47 @@ services:
       CONNECT_PLUGIN_PATH: /usr/share/java,/usr/share/confluent-hub-components
       AWS_ACCESS_KEY_ID: ${MINIO_ROOT_USER}
       AWS_SECRET_ACCESS_KEY: ${MINIO_ROOT_PASSWORD}
+
+    healthcheck:
+      test: ["CMD", "curl", "-f", "http://localhost:8083/connectors"]
+      interval: 15s
+      timeout: 10s
+      retries: 12
+      start_period: 60s
+
     restart: always
   
+  kafka-connect-init:
+    image: curlimages/curl:8.5.0
+    container_name: kafka-connect-init
+    depends_on:
+      kafka-connect:
+        condition: service_healthy
+      minio:
+        condition: service_healthy
+    volumes:
+      - ./kafka-connect:/config:ro
+    entrypoint: >
+      sh -c '
+        echo "Waiting for Kafka Connect REST API...";
+        curl -s -f -X PUT http://kafka-connect:8083/connectors/opensky-avro-parquet-sink/config \
+          -H "Content-Type: application/json" \
+          -d @/config/opensky-s3-sink.json;
+        echo "";
+        echo "Checking connector status...";
+        curl -s http://kafka-connect:8083/connectors/opensky-avro-parquet-sink/status;
+        echo "";
+      '
+    restart: "no"
+
+
   schema-registry:
     image: confluentinc/cp-schema-registry:7.5.0
     container_name: schema-registry
     hostname: schema-registry
     depends_on:
-      - kafka
+      kafka:
+        condition: service_healthy
     ports:
       - "8082:8081"
     environment:
@@ -347,6 +402,14 @@ services:
       SCHEMA_REGISTRY_HEAP_OPTS: "-Xms128M -Xmx256M"
     mem_limit: 512m
     cpus: 0.5
+
+    healthcheck:
+      test: ["CMD", "curl", "-f", "http://localhost:8081/subjects"]
+      interval: 10s
+      timeout: 10s
+      retries: 12
+      start_period: 30s
+    
     restart: unless-stopped
 
   spark:
@@ -371,8 +434,11 @@ services:
       PYSPARK_DRIVER_PYTHON: /usr/bin/python3
   
     depends_on:
-      - kafka
-      - minio
+      kafka:
+        condition: service_healthy
+
+      minio:
+        condition: service_started
     restart: always
 
   airflow-log-cleaner:
@@ -641,3 +707,4 @@ services:
         condition: service_completed_successfully
 volumes:
   postgres-db-volume:
+  kafka-data:
