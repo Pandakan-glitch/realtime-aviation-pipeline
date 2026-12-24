@@ -81,7 +81,14 @@ cd realtime-aviation-pipeline
 
 **2. Configure environment variables**
 
+Copy `.env.example` to `.env`:
+
+```bash
+# Linux / macOS / Git Bash
 cp .env.example .env
+
+# Windows PowerShell
+Copy-Item .env.example .env
 
 **3. Configure dbt**
 
