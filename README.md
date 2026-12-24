@@ -81,7 +81,7 @@ cd realtime-aviation-pipeline
 
 **2. Configure environment variables**
 
-Create a `.env` file in the project directory and provide the required credentials and configuration values.
+cp .env.example .env
 
 **3. Configure dbt**
 
