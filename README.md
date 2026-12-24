@@ -92,9 +92,14 @@ cp .env.example .env
 Copy-Item .env.example .env
 ```
 **3. Configure dbt**
-
-Copy the example dbt profile configuration and update the Trino connection settings.
-
+Copy the example dbt profile configuration to profiles.yml:
+```bash
+# Linux / macOS / Git Bash
+cp dbt-profiles/profiles.yml.example dbt-profiles/profiles.yml
+```
+```bash
+Copy-Item dbt-profiles\profiles.yml.example dbt-profiles\profiles.yml
+```
 **4. Build and start the infrastructure**
 
 ```bash
