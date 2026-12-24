@@ -1,0 +1,12 @@
+# Environment variables
+.env
+.env.*
+
+# Keep example environment file
+!.env.example
+
+# dbt profiles
+dbt-profiles/profiles.yml
+
+# Keep example dbt profile
+!dbt-profiles/profiles.yml.example
