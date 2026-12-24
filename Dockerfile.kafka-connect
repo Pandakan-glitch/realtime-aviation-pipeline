@@ -1,0 +1,23 @@
+
+FROM confluentinc/cp-kafka-connect:7.5.0
+
+# ==========================================
+# JDBC SINK / SOURCE CONNECTOR
+# ==========================================
+RUN confluent-hub install --no-prompt confluentinc/kafka-connect-jdbc:latest
+
+# Use a consistent PostgreSQL JDBC driver
+RUN rm -f /usr/share/confluent-hub-components/confluentinc-kafka-connect-jdbc/lib/postgresql-*.jar
+
+RUN wget https://repo1.maven.org/maven2/org/postgresql/postgresql/42.7.10/postgresql-42.7.10.jar \
+    -P /usr/share/confluent-hub-components/confluentinc-kafka-connect-jdbc/lib/
+
+# ==========================================
+# S3 SINK CONNECTOR FOR MINIO
+# ==========================================
+RUN confluent-hub install --no-prompt confluentinc/kafka-connect-s3:10.4.2
+
+# ==========================================
+# VERIFY CONNECTOR INSTALLATION
+# ==========================================
+RUN ls /usr/share/confluent-hub-components/
