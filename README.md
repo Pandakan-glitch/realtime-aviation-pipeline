@@ -68,50 +68,34 @@ realtime-aviation-pipeline/
 
 - Docker Desktop
 - Docker Compose
-- Python (required version specified in project configuration)
-- Aviation data source API access, if required
+- Git
 
-### Installation
+### Setup
 
 **1. Clone the repository**
 
 ```bash
 git clone https://github.com/Pandakan-glitch/realtime-aviation-pipeline.git
-
 cd realtime-aviation-pipeline
 ```
 
-**2. Configure dbt**
+**2. Configure environment variables**
 
-Copy the example profile configuration:
+Create a `.env` file in the project directory and provide the required credentials and configuration values.
 
-```bash
-cp dbt-project/profiles.yml.example dbt-project/profiles.yml
-```
+**3. Configure dbt**
 
-Update the connection settings according to your local environment.
+Copy the example dbt profile configuration and update the Trino connection settings.
 
-**3. Start the infrastructure**
+**4. Build and start the infrastructure**
 
 ```bash
-docker compose -f docker/docker-compose.yaml up -d --build
+docker compose up -d --build
 ```
 
-**4. Install producer dependencies**
+All configured services, including the Kafka producer, Kafka Connect, Spark, Airflow, MinIO, and Trino, are managed through Docker Compose.
 
-```bash
-pip install -r producer/requirements.txt
-```
-
-**5. Start the producer**
-
-```bash
-python producer/kafka_producer.py
-```
-
-**6. Access the services**
-
-Open the corresponding service interfaces using the ports configured in Docker Compose.
+The producer starts automatically as part of the infrastructure deployment.
 
 ## Pipeline Screenshots
 
