@@ -1,0 +1,12 @@
+opensky_dbt:
+  target: dev
+  outputs:
+    dev:
+      type: trino
+      method: none
+      host: trino
+      port: 8080
+      user: airflow
+      catalog: iceberg
+      schema: gold
+      threads: 4
