@@ -1,0 +1,7 @@
+version: 2
+
+sources:
+  - name: opensky_silver
+    schema: silver
+    tables:
+      - name: streaming_clean
