@@ -52,66 +52,22 @@ The pipeline organizes data into the following logical layers:
 
 ```text
 realtime-aviation-pipeline/
-│
-├── dags/
+├── dags/                          # Airflow DAGs (Streaming, Clean/Dirty, dbt Gold)
 │   ├── Dag_Stream.py
 │   ├── gold_dbt_pipeline.py
 │   └── opensky_clean_dirty_data.py
-│
-├── Etl/
+├── Etl/                           # Kafka producer & PySpark streaming jobs
 │   ├── Etl_stream.py
 │   └── kafka_producer.py
-│
-├── dbt-profiles/
-│   └── profiles.yml.example
-│
-├── dbt-projects/
-│   └── opensky_dbt/
-│       ├── models/
-│       │   └── gold/
-│       │       ├── dim_aircraft.sql
-│       │       ├── dim_flight_date.sql
-│       │       ├── fact_flights.sql
-│       │       └── sources.yml
-│       └── dbt_project.yml
-│
-├── docker/
-│   ├── Dockerfile
-│   ├── Dockerfile.kafka-connect
-│   ├── Dockerfile.kafka-producer
-│   ├── Dockerfile.spark
-│   ├── docker-compose.yaml
-│   │
-│   ├── hive-metastore/
-│   │   └── conf/
-│   │       └── hive-site.xml
-│   │
-│   ├── kafka-connect/
-│   │   └── opensky-s3-sink.json
-│   │
-│   └── trino/
-│       └── etc/
-│           ├── catalog/
-│           │   ├── hive.properties
-│           │   └── iceberg.properties
-│           ├── config.properties
-│           ├── jvm.config
-│           └── node.properties
-│
-├── docs/
-│   ├── screenshots/
-│   │   ├── airflow-dag-graph.png
-│   │   ├── airflow-logs.png
-│   │   ├── dbeaver-fact.png
-│   │   ├── dbeaver-snapshots.png
-│   │   ├── minio-dirty.png
-│   │   ├── minio-gold.png
-│   │   └── trino-plan.png
-│   │
-│   └── data_flow_and_architecture_diagram.drawio.png
-│
+├── dbt-projects/opensky_dbt/      # Star schema models (dim_aircraft, fact_flights)
+├── dbt-profiles/                  # dbt connection template (profiles.yml.example)
+├── hive-metastore/                # Hive Metastore configuration (hive-site.xml)
+├── kafka-connect/                 # S3 Sink connector config (opensky-s3-sink.json)
+├── trino/etc/                     # Trino coordinator & catalog properties
+├── docs/                          # Architecture diagram & execution screenshots
+├── docker-compose.yaml            # Multi-container orchestration
+├── Dockerfile*                    # Custom images (Airflow, Spark, Kafka Connect/Producer)
 ├── .env.example
-├── .gitignore
 └── README.md
 ```
 
