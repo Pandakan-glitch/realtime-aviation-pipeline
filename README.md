@@ -52,12 +52,65 @@ The pipeline organizes data into the following logical layers:
 
 ```text
 realtime-aviation-pipeline/
-├── dags/               # Airflow DAGs and orchestration
-├── producer/           # Python Kafka producer
-├── spark/              # Spark streaming and ETL jobs
-├── dbt-project/        # dbt models and configuration
-├── docker/             # Dockerfiles and Compose configuration
-├── docs/               # Architecture diagrams and screenshots
+│
+├── dags/
+│   ├── Dag_Stream.py
+│   ├── gold_dbt_pipeline.py
+│   └── opensky_clean_dirty_data.py
+│
+├── Etl/
+│   ├── Etl_stream.py
+│   └── kafka_producer.py
+│
+├── dbt-profiles/
+│   └── profiles.yml.example
+│
+├── dbt-projects/
+│   └── opensky_dbt/
+│       ├── models/
+│       │   └── gold/
+│       │       ├── dim_aircraft.sql
+│       │       ├── dim_flight_date.sql
+│       │       ├── fact_flights.sql
+│       │       └── sources.yml
+│       └── dbt_project.yml
+│
+├── docker/
+│   ├── Dockerfile
+│   ├── Dockerfile.kafka-connect
+│   ├── Dockerfile.kafka-producer
+│   ├── Dockerfile.spark
+│   ├── docker-compose.yaml
+│   │
+│   ├── hive-metastore/
+│   │   └── conf/
+│   │       └── hive-site.xml
+│   │
+│   ├── kafka-connect/
+│   │   └── opensky-s3-sink.json
+│   │
+│   └── trino/
+│       └── etc/
+│           ├── catalog/
+│           │   ├── hive.properties
+│           │   └── iceberg.properties
+│           ├── config.properties
+│           ├── jvm.config
+│           └── node.properties
+│
+├── docs/
+│   ├── screenshots/
+│   │   ├── airflow-dag-graph.png
+│   │   ├── airflow-logs.png
+│   │   ├── dbeaver-fact.png
+│   │   ├── dbeaver-snapshots.png
+│   │   ├── minio-dirty.png
+│   │   ├── minio-gold.png
+│   │   └── trino-plan.png
+│   │
+│   └── data_flow_and_architecture_diagram.drawio.png
+│
+├── .env.example
 ├── .gitignore
 └── README.md
 ```
