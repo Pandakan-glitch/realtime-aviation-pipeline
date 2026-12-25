@@ -488,14 +488,20 @@ services:
     cpus: 1.5
 
     hostname: trino
+
     ports:
-
       - "8081:8080"
-    volumes:
 
+    environment:
+      MINIO_ROOT_USER: ${MINIO_ROOT_USER}
+      MINIO_ROOT_PASSWORD: ${MINIO_ROOT_PASSWORD}
+
+    volumes:
       - ./trino/etc:/etc/trino
+
     depends_on:
       - minio
+
     restart: always
     
   airflow-webserver:
